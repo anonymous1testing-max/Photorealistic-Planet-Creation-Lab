@@ -194,6 +194,7 @@
 
 <div class="sheet hab-only" id="sh-surface">
   <h2>Surface &amp; ocean</h2>
+  <div class="row"><div class="lab"><span>Keep my map's own pixels</span><span id="v-keepPhoto"></span></div><div class="hint">For maps that already look real, like a NASA Blue Marble: your pixels are kept and only finer detail is added when you export bigger. <b id="photoSays">Load a map to see how real it looks.</b> 0 = always rebuild the land</div><input id="keepPhoto" type="range" min="0" max="1" step="0.05" value="1"></div>
   <div class="row"><div class="lab"><span>Keep my colours</span><span id="v-keepColor"></span></div><div class="hint">How much of your map's own colours (like red outback or grey steppe) stay. 0 = Earth colours only</div><input id="keepColor" type="range" min="0" max="1" step="0.05" value="0.85"></div>
   <div class="row"><div class="lab"><span>Keep my painted detail</span><span id="v-keepDetail"></span></div><div class="hint">Keeps the fine texture you painted (rivers, ridges, patterns). 0 = soft generated texture only</div><input id="keepDetail" type="range" min="0" max="1" step="0.05" value="0.7"></div>
   <div class="row"><div class="lab"><span>Extra fine texture</span><span id="v-detail"></span></div><div class="hint">Amount of generated fine texture on the land. Mostly visible up close</div><input id="detail" type="range" min="0" max="2" step="0.05" value="1"></div>
@@ -534,7 +535,27 @@ function analyze(inp, hmap, P, progress, lut){
   // ocean depth (0 at coast -> 1 deep), shelf width from input brightness hints
   const depth = new Float32Array(N);
   for(let i=0;i<N;i++) depth[i] = terr[i] ? 0 : clamp(1 - Math.exp(-seaD[i]/(P.shelfKm)), 0, 1);
-  return {W, H, terr, ice, lake:P.lakes?lake:new Uint8Array(N), h, T, M, river, depth, det, tint};
+  return {W, H, terr, ice, lake:P.lakes?lake:new Uint8Array(N), h, T, M, river, depth, det, tint, photo: photoScore(rgba, W, H, lut)};
+}
+/* How much the map already looks like a real satellite photo (0..1). Real photos have land colours that match
+   real Earth surface colours closely, and a calm, even ocean; painted maps have invented colours and brushy water. */
+function photoScore(rgba, W, H, lut){
+  const f = Math.max(1, Math.round(W/512)), w = Math.floor(W/f), h = Math.floor(H/f), n = w*h;
+  const R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n);
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){ let r = 0, g = 0, b = 0;
+    for(let j=0;j<f;j++) for(let i=0;i<f;i++){ const o = ((y*f+j)*W + x*f+i)*4; r += rgba[o]; g += rgba[o+1]; b += rgba[o+2]; }
+    const k = y*w+x, q = f*f; R[k] = r/q; G[k] = g/q; B[k] = b/q; }
+  const col = lut ? lut.col : null, nc = col ? col.length/3 : 0, dl = [], L = new Float32Array(n), wat = new Uint8Array(n);
+  for(let k=0;k<n;k++){ const y = (k/w)|0, lat = Math.abs(90-(y+0.5)*180/h), r = R[k], g = G[k], b = B[k];
+    L[k] = 0.299*r+0.587*g+0.114*b; wat[k] = isWater(r,g,b,12) && lat < 60 ? 1 : 0;
+    if(lat >= 60 || isWater(r,g,b,12) || !nc || (k % 2)) continue;
+    let best = 1e18; for(let c=0;c<nc;c++){ const dr = r-col[3*c], dg = g-col[3*c+1], db = b-col[3*c+2], d = dr*dr+dg*dg+db*db; if(d < best) best = d; }
+    dl.push(Math.sqrt(best)); }
+  if(dl.length < 200) return 0;
+  dl.sort((a,b)=>a-b); const med = dl[dl.length>>1];
+  const Lb = blur(L, w, h, 3); let sh = 0, nw = 0; for(let k=0;k<n;k++) if(wat[k]){ sh += Math.abs(L[k]-Lb[k]); nw++; }
+  const oc = nw > 200 ? sh/nw : 2.5;
+  return clamp((17 - med)/6, 0, 1) * clamp((4.6 - oc)/1.6, 0, 1);
 }
 
 /* pack fields into compact arrays that can be shipped to workers */
@@ -545,7 +566,7 @@ function pack(F){
     b[o+4] = Math.round(F.river[i]*255); b[o+5] = Math.round(F.depth[i]*255);
     b[o+6] = (F.terr[i]?1:0) | (F.ice[i]?2:0) | (F.lake[i]?4:0); b[o+7] = Math.round(clamp((F.det[i]||1)/2,0,1)*255);
     for(let c=0;c<3;c++) b[o+8+c] = clamp(Math.round((F.tint[c][i]||0)*0.5+128),0,255); }
-  return {W:F.W, H:F.H, buf:b};
+  return {W:F.W, H:F.H, buf:b, photo:F.photo||0};
 }
 
 /* ------------------------------------------------------------ synthesis of output rows */
@@ -593,6 +614,7 @@ function synthRows(pk, lut, P, OW, OH, y0, y1, src, prep, padT, xa, bw){
   const c3 = [0,0,0], a2 = [0,0], lush = [0,0,0], la2 = [0,0];
   const deep = P.oceanDeep, shelf = P.oceanShelf, iceC = [lut.ice[0]*0.35+236*0.65, lut.ice[1]*0.35+240*0.65, lut.ice[2]*0.35+246*0.65];
   const fineF = OW/16;   // noise frequency that reaches ~pixel scale
+  const KP = clamp((pk.photo != null ? pk.photo : (P.photo || 0))*(P.keepPhoto == null ? 1 : P.keepPhoto), 0, 1), subD = clamp(((P.srcScale||1) - 1)/1.5, 0, 1);
   // smooth coast / ice classification from the full-resolution source (no speckle)
   let wsb = null, isb = null;
   let lsb = null;
@@ -635,7 +657,7 @@ function synthRows(pk, lut, P, OW, OH, y0, y1, src, prep, padT, xa, bw){
         if(inland) t = 0.85;
         orr = shelf[0]*(1-t)+deep[0]*t; og = shelf[1]*(1-t)+deep[1]*t; ob = shelf[2]*(1-t)+deep[2]*t;
         const g = 1 + 0.025*fbm(px,py,pz, 200, 3, 0.6, S+91); orr*=g; og*=g; ob*=g; }
-      let R = orr, G = og, B = ob;
+      let R = orr, G = og, B = ob, detl = 0;
       if(landA > 0){
         const T = samp(fT,fx,fy), hgt = samp(fH,fx,fy), riv = samp(fR,fx,fy), lk = samp(fK,fx,fy), sh = samp(shade,fx,fy);
         // organic biome boundaries: domain-warped breakup of the moisture field (like the Sahel)
@@ -655,6 +677,7 @@ function synthRows(pk, lut, P, OW, OH, y0, y1, src, prep, padT, xa, bw){
         // 4 octaves: the finest stays above ~2.5 output pixels (finer octaves only alias into black specks)
         const h1 = fbm(px,py,pz, fineF/12, 4, 0.55, S+40), h2 = fbm(px-e*0.7,py+e*0.7,pz, fineF/12, 4, 0.55, S+40);
         const micro = (h1-h2)*(0.25+relief)*3.2;
+        detl = clamp(micro, -0.12, 0.12) + 0.6*(pnoise(px*fineF/2.2, py*fineF/2.2, pz*fineF/2.2, S+35))*0.05*P.detail;
         // granular albedo (fields, soil, canopy) with Earth-learned strength
         const gran = (pnoise(px*fineF/3, py*fineF/3, pz*fineF/3, S+31)*0.6 + pnoise(px*fineF/1.8, py*fineF/1.8, pz*fineF/1.8, S+32)*0.4)*0.75;
         const patch = fbm(px,py,pz, fineF/8, 3, 0.6, S+30);
@@ -684,6 +707,9 @@ function synthRows(pk, lut, P, OW, OH, y0, y1, src, prep, padT, xa, bw){
         R = R*(1-k)+ir0*nn*k; G = G*(1-k)+ig0*nn*k; B = B*(1-k)+ib0*nn*k; }
       // soft highlight roll-off (no blown-out deserts)
       const kn = 205; if(R > kn) R = kn + (255-kn)*(1-Math.exp(-(R-kn)/(255-kn))); if(G > kn) G = kn + (255-kn)*(1-Math.exp(-(G-kn)/(255-kn))); if(B > kn) B = kn + (255-kn)*(1-Math.exp(-(B-kn)/(255-kn)));
+      // a map that already looks like a real photo keeps its own pixels; only detail finer than the map is added
+      if(KP > 0 && src){ const s4 = so*4, f = 1 + subD*detl*landA;
+        R = R*(1-KP) + src[s4]*f*KP; G = G*(1-KP) + src[s4+1]*f*KP; B = B*(1-KP) + src[s4+2]*f*KP; }
       out[o] = R; out[o+1] = G; out[o+2] = B; out[o+3] = 255;
     }
   }
@@ -1288,8 +1314,8 @@ function moonExtrasSync(){ const on = parseFloat($('craterDensity').value) > 0 |
 function moonParams(){ const P = Object.assign({}, PTS.MOON_DEFAULTS);
   for(const k of MOON_SLIDERS) P[k === 'mrelief' ? 'relief' : k] = parseFloat($(k).value);
   P.seed = (+$('mseed').value|0) || 1; return P; }
-const sliders = ['keepColor','keepDetail','biomeContrast','calm','mountains','erosionIters','relief','keepLayout','wetness','warmth','breakup','vibrance','detail','shelfKm'];
-const fmt = {keepColor:v=>Math.round(v*100)+'%', keepDetail:v=>Math.round(v*100)+'%', biomeContrast:v=>v.toFixed(2)+'×', calm:v=>Math.round(v*100)+'%', mountains:v=>v.toFixed(2)+'×', erosionIters:v=>v===0?'off':v+' passes', relief:v=>v.toFixed(2), keepLayout:v=>Math.round(v*100)+'%',
+const sliders = ['keepPhoto','keepColor','keepDetail','biomeContrast','calm','mountains','erosionIters','relief','keepLayout','wetness','warmth','breakup','vibrance','detail','shelfKm'];
+const fmt = {keepPhoto:v=>v===0?'off':Math.round(v*100)+'%', keepColor:v=>Math.round(v*100)+'%', keepDetail:v=>Math.round(v*100)+'%', biomeContrast:v=>v.toFixed(2)+'×', calm:v=>Math.round(v*100)+'%', mountains:v=>v.toFixed(2)+'×', erosionIters:v=>v===0?'off':v+' passes', relief:v=>v.toFixed(2), keepLayout:v=>Math.round(v*100)+'%',
   wetness:v=>(v>0?'+':'')+Math.round(v*100), warmth:v=>(v>0?'+':'')+Math.round(v*100), breakup:v=>v.toFixed(2)+'×', vibrance:v=>v.toFixed(2)+'×', detail:v=>v.toFixed(2)+'×', shelfKm:v=>v+' km'};
 const TERRAIN_KEYS = new Set(['keepColor','keepDetail','calm','mountains','erosionIters','radiusKm','seed','keepLayout','wetness','warmth','shelfKm']);
 for(const k of sliders){ const el = $(k); const show = () => { $('v-'+k).textContent = fmt[k](parseFloat(el.value)); el.style.setProperty('--p', ((el.value-el.min)/(el.max-el.min)*100)+'%'); };
@@ -1526,7 +1552,7 @@ async function updatePatch(){
 }
 async function ensurePool(){
   while(pool.length < NW){ const w = new Worker(workerURL); w.onerror = e => console.error('worker', e.message); pool.push(w); }
-  if(poolPk !== S.pk){ await Promise.all(pool.map(w => { const pk = {W:S.pk.W, H:S.pk.H, buf:S.pk.buf.slice()}; return poolCall(w, {cmd:'setpk', pk}, [pk.buf.buffer]); })); poolPk = S.pk; }
+  if(poolPk !== S.pk){ await Promise.all(pool.map(w => { const pk = {W:S.pk.W, H:S.pk.H, buf:S.pk.buf.slice(), photo:S.pk.photo}; return poolCall(w, {cmd:'setpk', pk}, [pk.buf.buffer]); })); poolPk = S.pk; }
 }
 async function render(OW, OH, height, onBand){
   const P = params(); const bands = []; const step = Math.max(8, Math.ceil(OH/(NW*6)));
@@ -1577,7 +1603,9 @@ async function generate(){
     setGlobe(cv, hv, lv); S.habP = params(); S.previewW = OW; patchOff(); schedulePatch(); pvGenerated(S.habP);
     const a = $('mapAfter'); a.getContext('2d').drawImage(cv, 0, 0);
     S.dirty = false; $('gen').textContent = 'Regenerate'; $('gen').classList.remove('need');
-    status('Done in ' + ((performance.now()-t0)/1000).toFixed(1) + ' s · preview 2048×1024 · export up to 16K');
+    { const ph = S.pk.photo || 0, k = ph*parseFloat($('keepPhoto').value);
+      $('photoSays').textContent = ph > 0.66 ? 'Your map looks like a real photo (' + Math.round(ph*100) + '%), so it is mostly kept.' : ph > 0.2 ? 'Your map looks partly real (' + Math.round(ph*100) + '%).' : 'Your map looks painted (' + Math.round(ph*100) + '% real), so the land is rebuilt.';
+      status('Done in ' + ((performance.now()-t0)/1000).toFixed(1) + ' s · ' + (k > 0.5 ? 'looks like a real photo: your pixels were kept' : 'land rebuilt like satellite imagery') + ' · export up to 16K'); }
     window.__lastGen = {ok:true, ms:performance.now()-t0};
   }catch(e){ console.error(e); resetPool(); status('⚠ Generation failed: ' + e.message + ' — try a smaller map or close other apps'); window.__lastGen = {ok:false, error:e.message}; }
   prog(null); S.busy = false; $('gen').disabled = false;
