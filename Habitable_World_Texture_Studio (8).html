@@ -1605,7 +1605,7 @@ async function generate(){
     S.dirty = false; $('gen').textContent = 'Regenerate'; $('gen').classList.remove('need');
     { const ph = S.pk.photo || 0, k = ph*parseFloat($('keepPhoto').value);
       $('photoSays').textContent = ph > 0.66 ? 'Your map looks like a real photo (' + Math.round(ph*100) + '%), so it is mostly kept.' : ph > 0.2 ? 'Your map looks partly real (' + Math.round(ph*100) + '%).' : 'Your map looks painted (' + Math.round(ph*100) + '% real), so the land is rebuilt.';
-      status('Done in ' + ((performance.now()-t0)/1000).toFixed(1) + ' s · ' + (k > 0.5 ? 'looks like a real photo: your pixels were kept' : 'land rebuilt like satellite imagery') + ' · export up to 16K'); }
+      status('Done in ' + ((performance.now()-t0)/1000).toFixed(1) + ' s · ' + (k > 0.5 ? 'looks like a real photo: your pixels were kept' : k > 0.15 ? 'partly real: ' + Math.round(k*100) + '% of your pixels kept, the rest rebuilt' : 'land rebuilt like satellite imagery') + ' · export up to 16K'); }
     window.__lastGen = {ok:true, ms:performance.now()-t0};
   }catch(e){ console.error(e); resetPool(); status('⚠ Generation failed: ' + e.message + ' — try a smaller map or close other apps'); window.__lastGen = {ok:false, error:e.message}; }
   prog(null); S.busy = false; $('gen').disabled = false;
